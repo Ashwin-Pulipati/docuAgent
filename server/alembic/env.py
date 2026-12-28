@@ -3,9 +3,9 @@ from __future__ import annotations
 from logging.config import fileConfig
 
 from sqlalchemy import engine_from_config, pool
-from sqlmodel import SQLModel
 
 from alembic import context
+from app.services.models import SQLModel
 from app.settings import settings
 
 config = context.config

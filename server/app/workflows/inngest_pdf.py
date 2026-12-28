@@ -1,141 +1,103 @@
 from __future__ import annotations
 
+import asyncio
 import uuid
+from typing import Any, cast
 
 import inngest
 from pydantic import BaseModel
-from sqlmodel import Session
+from qdrant_client.models import PointStruct
 
-from app.services.chunking import LlamaIndexChunker
-from app.services.db import engine
-from app.services.embeddings import OpenAIEmbedder
+from app.domain.enums import DocumentStatus, WorkflowEvent
+from app.services.chunking import PageChunk
+from app.services.container import ServiceContainer, container
+from app.services.content_purger import ContentPurger, ContentRef
+from app.services.db import open_session
 from app.services.repositories import DocumentRepo
-from app.services.storage import LocalStorage
-from app.services.vector_store import QdrantVectorStore
 from app.settings import settings
-from app.workflows.inngest_app import get_inngest_client
+from app.workflows.failures import fail_fast_on_account_errors
+from app.workflows.inngest_app import inngest_client
 
-inngest_client = get_inngest_client()
-
-chunker = LlamaIndexChunker()
-embedder = OpenAIEmbedder(api_key=settings.openai_api_key, model=settings.embed_model)
-storage = LocalStorage(settings.uploads_dir)
+EMBED_BATCH_SIZE = 100
 
 
-class Chunked(BaseModel):
+class PdfSource(BaseModel):
     doc_id: str
+    pdf_path: str
     source_id: str
     sha256: str
-    pdf_path: str
-    chunks: list[str]
-    chunk_metadatas: list[dict]
 
 
-class Upserted(BaseModel):
-    ingested: int
+class PdfIngestion:
+    def __init__(self, source: PdfSource, services: ServiceContainer = container) -> None:
+        self.source = source
+        self.services = services
 
+    async def load_and_chunk(self) -> list[dict[str, Any]]:
+        await asyncio.to_thread(self.set_status, DocumentStatus.PROCESSING)
+        chunks = await self.services.chunker.load_and_chunk(self.source.pdf_path)
+        return cast(list[dict[str, Any]], chunks)
 
-async def _load_and_chunk(doc_id: str, pdf_path: str, source_id: str, sha256: str) -> dict:
-    """
-    Asynchronous helper to load PDF and split into chunks.
-    """
-    chunk_dicts = await chunker.load_and_chunk_pdf(pdf_path)
-    chunks = [c["text"] for c in chunk_dicts]
-    metadatas = [{"page_number": c["page_number"]} for c in chunk_dicts]
-    
-    return Chunked(
-        doc_id=doc_id, 
-        source_id=source_id, 
-        sha256=sha256, 
-        pdf_path=pdf_path, 
-        chunks=chunks,
-        chunk_metadatas=metadatas
-    ).model_dump()
+    def embed_and_upsert(self, chunks: list[PageChunk]) -> int:
+        for start in range(0, len(chunks), EMBED_BATCH_SIZE):
+            batch = chunks[start : start + EMBED_BATCH_SIZE]
+            with fail_fast_on_account_errors():
+                vectors = self.services.embedder.embed([chunk["text"] for chunk in batch])
+            self.services.vector_store.upsert(
+                [
+                    self._to_point(start + offset, chunk, vector)
+                    for offset, (chunk, vector) in enumerate(zip(batch, vectors, strict=True))
+                ]
+            )
+        return len(chunks)
 
+    def complete(self, chunk_count: int) -> None:
+        is_kept = self.set_status(DocumentStatus.INGESTED, chunk_count)
+        if is_kept and settings.delete_pdf_after_ingest:
+            self.services.storage.delete(self.source.pdf_path)
 
-def _embed_and_upsert(payload_dict: dict) -> dict:
-    """
-    Synchronous helper to embed chunks and upsert to Qdrant.
-    """
-    payload = Chunked.model_validate(payload_dict)
-    
-    if not payload.chunks:
-        return Upserted(ingested=0).model_dump()
+    def fail(self) -> None:
+        self.set_status(DocumentStatus.FAILED)
 
-    # Lazy init Qdrant
-    store = QdrantVectorStore(
-        url=settings.qdrant_url, 
-        api_key=settings.qdrant_api_key,
-        collection=settings.qdrant_collection, 
-        dim=settings.embed_dim
-    )
-    
-    BATCH_SIZE = 100
-    total_ingested = 0
-    
-    for i in range(0, len(payload.chunks), BATCH_SIZE):
-        batch_chunks = payload.chunks[i : i + BATCH_SIZE]
-        batch_metadatas = payload.chunk_metadatas[i : i + BATCH_SIZE]
-        
-        # Embed batch
-        vecs = embedder.embed(batch_chunks)
-        
-        # Generate IDs and payloads for batch
-        ids = []
-        payloads = []
-        
-        for j, text in enumerate(batch_chunks):
-            global_index = i + j
-            # Create deterministic ID based on doc_id and index
-            chunk_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{payload.doc_id}:{global_index}"))
-            ids.append(chunk_id)
-            
-            payloads.append({
-                "doc_id": payload.doc_id,
-                "source": payload.source_id,
-                "sha256": payload.sha256,
-                "chunk_index": global_index,
-                "text": text,
-                "page_number": batch_metadatas[j]["page_number"]
-            })
+    def set_status(self, status: DocumentStatus, chunk_count: int | None = None) -> bool:
+        with open_session() as session:
+            documents = DocumentRepo(session)
+            if documents.set_status(self.source.doc_id, status, chunk_count):
+                return True
+            reference = ContentRef(self.source.sha256, self.source.pdf_path)
+            ContentPurger(documents, self.services).purge(reference)
+            return False
 
-        # Upsert batch
-        store.upsert(ids, vecs, payloads)
-        total_ingested += len(batch_chunks)
-
-    return Upserted(ingested=total_ingested).model_dump()
+    def _to_point(self, index: int, chunk: PageChunk, vector: list[float]) -> PointStruct:
+        return PointStruct(
+            id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"{self.source.doc_id}:{index}")),
+            vector=vector,
+            payload={
+                "doc_id": self.source.doc_id,
+                "source": self.source.source_id,
+                "sha256": self.source.sha256,
+                "chunk_index": index,
+                "text": chunk["text"],
+                "page_number": chunk["page_number"],
+            },
+        )
 
 
 @inngest_client.create_function(
     fn_id="RAG: Ingest PDF (Postgres + Qdrant)",
-    trigger=inngest.TriggerEvent(event="rag/inngest_pdf"),
+    trigger=inngest.TriggerEvent(event=WorkflowEvent.INGEST_PDF.value),
+    retries=1,
 )
-async def inngest_pdf(ctx: inngest.Context):
-    doc_id = str(ctx.event.data["doc_id"])
-    pdf_path = str(ctx.event.data["pdf_path"])
-    source_id = str(ctx.event.data.get("source_id", pdf_path))
-    sha256 = str(ctx.event.data.get("sha256", ""))
-
+async def inngest_pdf(ctx: inngest.Context) -> dict[str, Any]:
+    ingestion = PdfIngestion(PdfSource.model_validate(ctx.event.data))
     try:
-        chunked = await ctx.step.run(
-            "load-and-chunk", 
-            lambda: _load_and_chunk(doc_id, pdf_path, source_id, sha256)
+        chunks = await ctx.step.run("load-and-chunk", ingestion.load_and_chunk)
+        count = await ctx.step.run(
+            "embed-and-upsert",
+            lambda: asyncio.to_thread(ingestion.embed_and_upsert, cast(list[PageChunk], chunks)),
         )
-        
-        upserted = await ctx.step.run(
-            "embed-and-upsert", 
-            lambda: _embed_and_upsert(chunked)
-        )
-        
-        with Session(engine) as session:
-            DocumentRepo(session).mark_ingested(doc_id, upserted["ingested"])
-       
-        if settings.delete_pdf_after_ingest:
-            storage.delete(chunked["pdf_path"])
-
-        return {"doc_id": doc_id, "ingested": upserted["ingested"]}
-
-    except Exception as e:
-        with Session(engine) as session:
-            DocumentRepo(session).mark_failed(doc_id)
-        raise e
+        await ctx.step.run("mark-ingested", lambda: asyncio.to_thread(ingestion.complete, count))
+    except Exception:
+        await asyncio.to_thread(ingestion.fail)
+        raise
+    return {"doc_id": ingestion.source.doc_id, "ingested": count}

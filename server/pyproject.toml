@@ -1,39 +1,50 @@
 [project]
-name = "server"
-version = "0.1.0"
-description = "Add your description here"
-readme = "README.md"
+name = "docuagent-server"
+version = "0.2.0"
+description = "FastAPI and Inngest backend for DocuAgent, an agentic RAG assistant for PDF documents"
 requires-python = ">=3.12"
 dependencies = [
-    "alembic>=1.17.2",
+    "alembic>=1.20.1",
     "clamd>=1.0.2",
-    "fastapi>=0.128.0",
-    "inngest>=0.5.13",
-    "llama-index-core>=0.14.12",
-    "llama-index-readers-file>=0.5.6",
-    "openai>=2.14.0",
-    "psycopg[binary]>=3.3.2",
-    "pydantic>=2.12.5",
-    "pydantic-settings>=2.12.0",
-    "python-dotenv>=1.2.1",
-    "python-multipart>=0.0.22",
-    "pypdf>=6.6.2",
-    "pymupdf>=1.23.0",
-    "pillow>=10.0.0",
-    "qdrant-client>=1.16.2",
-    "requests>=2.32.5",
-    "sqlmodel>=0.0.31",
-    "streamlit>=1.52.2",
-    "uvicorn>=0.40.0",
+    "fastapi>=0.169.0",
+    "httpx>=0.29.0",
+    "inngest>=0.5.21",
+    "llama-index-core>=0.14.26",
+    "openai>=3.76.1",
+    "psycopg[binary]>=3.3.11",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.4",
+    "pymupdf>=2.3",
+    "python-multipart>=0.0.37",
+    "qdrant-client>=1.21.0",
+    "sqlmodel>=0.0.53",
+    "uvicorn>=0.58.0",
+]
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.414",
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
 ]
 
 [tool.ruff]
 line-length = 100
+extend-exclude = ["alembic/versions"]
+
+[tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
 [tool.pyright]
-typeCheckingMode = "basic"
-reportMissingTypeStubs = "none"
+typeCheckingMode = "standard"
+reportIncompatibleVariableOverride = false
 venvPath = "."
 venv = ".venv"
-exclude = ["alembic"]
+exclude = ["alembic", ".venv", "**/__pycache__"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/conftest.py" = ["E402"]
