@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import sessionmaker
-from sqlmodel import SQLModel, create_engine
+from sqlmodel import Session, create_engine
 
 from app.settings import settings
 
@@ -14,8 +15,12 @@ def build_engine() -> Engine:
 
 
 engine: Engine = build_engine()
-SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 
-def create_tables_dev_only() -> None:
-    SQLModel.metadata.create_all(engine)
+def open_session() -> Session:
+    return Session(engine, expire_on_commit=False)
+
+
+def get_session() -> Iterator[Session]:
+    with open_session() as session:
+        yield session

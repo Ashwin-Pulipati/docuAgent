@@ -20,24 +20,25 @@ class LocalStorage:
         self.base = Path(uploads_dir)
         self.base.mkdir(parents=True, exist_ok=True)
 
-    def save_pdf(self, filename: str, file_bytes: bytes) -> StoredFile:
+    def save_pdf(self, filename: str, content: bytes) -> StoredFile:
+        sha256 = hashlib.sha256(content).hexdigest()
+        path = self.base / f"{sha256}.pdf"
         try:
-            sha = hashlib.sha256(file_bytes).hexdigest()
-            safe_name = filename.replace("/", "_").replace("\\", "_")
-            ext = Path(safe_name).suffix.lower() or ".pdf"
-            path = self.base / f"{sha}{ext}"
-            path.write_bytes(file_bytes)
-            return StoredFile(
-                path=str(path.resolve()),
-                filename=safe_name,
-                sha256=sha,
-                size_bytes=len(file_bytes),
-            )
-        except Exception as e:
-            raise StorageError(f"Failed to save PDF: {e}") from e
+            path.write_bytes(content)
+        except OSError as error:
+            raise StorageError("The file could not be saved.") from error
+        return StoredFile(
+            path=str(path.resolve()),
+            filename=filename.replace("/", "_").replace("\\", "_"),
+            sha256=sha256,
+            size_bytes=len(content),
+        )
+
+    def exists(self, path: str) -> bool:
+        return Path(path).is_file()
 
     def delete(self, path: str) -> None:
         try:
             Path(path).unlink(missing_ok=True)
-        except Exception as e:
-            raise StorageError(f"Failed to delete file: {e}") from e
+        except OSError as error:
+            raise StorageError("The file could not be deleted.") from error

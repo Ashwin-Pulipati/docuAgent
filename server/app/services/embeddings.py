@@ -11,5 +11,5 @@ class OpenAIEmbedder:
     def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        resp = self.client.embeddings.create(model=self.model, input=texts)  
-        return [item.embedding for item in resp.data]
+        response = self.client.embeddings.create(model=self.model, input=texts)
+        return [item.embedding for item in response.data]

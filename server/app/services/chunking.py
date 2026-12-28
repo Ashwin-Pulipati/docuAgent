@@ -1,102 +1,71 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from typing import TypedDict
 
-import fitz  # PyMuPDF
+import pymupdf
 from llama_index.core.node_parser import SentenceSplitter
 
+from app.rag.passages import IMAGE_MARKER
 from app.services.vision import VisionService
-from app.settings import settings
+
+logger = logging.getLogger(__name__)
+
+MIN_IMAGE_EDGE_PX = 150
+MAX_CONCURRENT_PAGES = 5
 
 
-class LlamaIndexChunker:
-    def __init__(self, chunk_size: int = 1000, chunk_overlap: int = 200) -> None:
+class PageChunk(TypedDict):
+    text: str
+    page_number: int
+
+
+class PdfChunker:
+    def __init__(
+        self, vision: VisionService, chunk_size: int = 1000, chunk_overlap: int = 200
+    ) -> None:
+        self.vision = vision
         self.splitter = SentenceSplitter(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
-        self.vision_service = VisionService(
-            api_key=settings.openai_api_key, 
-            model=settings.vision_model
-        )
 
-    async def _process_images(self, doc: fitz.Document, page: fitz.Page) -> list[str]:
-        """
-        Extracts and describes images from a PDF page.
-        """
-        image_list = page.get_images(full=True)
-        image_tasks = []
-        
-        for img in image_list:
-            xref = img[0]
+    async def load_and_chunk(self, path: str) -> list[PageChunk]:
+        semaphore = asyncio.Semaphore(MAX_CONCURRENT_PAGES)
+        with pymupdf.open(path) as document:
+            pages = await asyncio.gather(
+                *(self._process_page(document, index, semaphore) for index in range(len(document)))
+            )
+        return [chunk for page in pages for chunk in page]
+
+    async def _process_page(
+        self, document: pymupdf.Document, index: int, semaphore: asyncio.Semaphore
+    ) -> list[PageChunk]:
+        async with semaphore:
             try:
-                base_image = doc.extract_image(xref)
-                image_bytes = base_image["image"]
-                width = base_image["width"]
-                height = base_image["height"]
-                
-                # Skip small icons/logos
-                if width < 150 or height < 150:
-                    continue
-                
-                image_tasks.append(self.vision_service.describe_image(image_bytes))
-            except Exception as e:
-                print(f"Failed to extract image xref {xref}: {e}")
-
-        if not image_tasks:
-            return []
-
-        descriptions = await asyncio.gather(*image_tasks)
-        return [d for d in descriptions if d]
-
-    async def _process_page(self, doc: fitz.Document, page_idx: int, sem: asyncio.Semaphore) -> list[dict]:
-        """
-        Process a single page: extract text + images, then chunk.
-        """
-        async with sem:
-            try:
-                # fitz is synchronous, but safe to access in single thread loop
-                page = doc[page_idx]
-                text = page.get_text()
-                
-                # Extract and describe images
-                valid_descriptions = await self._process_images(doc, page)
-                
-                # Explicitly ensure text is a string
-                text_content = str(text) if text is not None else ""
-                
-                if valid_descriptions:
-                    text_content += "\n\n" + "\n\n".join(
-                        [f"--- [Image Description] ---\n{d}" for d in valid_descriptions]
-                    )
-                
-                if not text_content.strip():
-                    return []
-
-                page_chunks = self.splitter.split_text(text_content)
-                return [{
-                    "text": c,
-                    "page_number": page_idx + 1
-                } for c in page_chunks]
-            except Exception as e:
-                print(f"Error processing page {page_idx + 1}: {e}")
+                page = document[index]
+                descriptions = await self._describe_images(document, page)
+                pieces = [
+                    *self.splitter.split_text(str(page.get_text())),
+                    *(
+                        f"{IMAGE_MARKER}\n{piece}"
+                        for description in descriptions
+                        for piece in self.splitter.split_text(description)
+                    ),
+                ]
+                return [
+                    {"text": piece, "page_number": index + 1} for piece in pieces if piece.strip()
+                ]
+            except Exception:
+                logger.exception("Failed to process page %d", index + 1)
                 return []
 
-    async def load_and_chunk_pdf(self, path: str) -> list[dict]:
-        """
-        Main entry point to load a PDF, process pages in parallel, and return chunks.
-        """
-        doc = fitz.open(path)
-        
-        # Limit concurrent page processing to avoid hitting rate limits
-        sem = asyncio.Semaphore(5)
-
-        try:
-            tasks = [self._process_page(doc, i, sem) for i in range(len(doc))]
-            results = await asyncio.gather(*tasks)
-        finally:
-            doc.close()
-        
-        # Flatten results
-        chunk_dicts = []
-        for r in results:
-            chunk_dicts.extend(r)
-            
-        return chunk_dicts
+    async def _describe_images(self, document: pymupdf.Document, page: pymupdf.Page) -> list[str]:
+        tasks = []
+        for reference, *_ in page.get_images(full=True):
+            try:
+                image = document.extract_image(reference)
+            except Exception:
+                logger.exception("Failed to extract image %s", reference)
+                continue
+            if min(image["width"], image["height"]) >= MIN_IMAGE_EDGE_PX:
+                tasks.append(self.vision.describe_image(image["image"], image["ext"]))
+        return [description for description in await asyncio.gather(*tasks) if description]

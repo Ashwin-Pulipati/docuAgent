@@ -1,167 +1,169 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from http import HTTPStatus
 
 from qdrant_client import QdrantClient
+from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.models import (
+    Condition,
     Distance,
     FieldCondition,
     Filter,
     MatchAny,
+    MatchText,
     MatchValue,
+    PayloadSchemaType,
     PointStruct,
+    QueryRequest,
+    Record,
+    ScoredPoint,
+    TextIndexParams,
+    TextIndexType,
+    TokenizerType,
     VectorParams,
 )
 
 from app.domain.errors import VectorStoreError
+from app.rag.passages import Passage
 
-
-@dataclass(frozen=True)
-class RetrievedChunk:
-    chunk_id: str
-    source: str
-    text: str
-    doc_id: str | None = None
-    chunk_index: int | None = None
-    page_number: int | None = None
+TEXT_FIELD = "text"
+READ_PAGE_SIZE = 256
+PAYLOAD_INDEXES = {
+    "doc_id": PayloadSchemaType.KEYWORD,
+    "sha256": PayloadSchemaType.KEYWORD,
+    TEXT_FIELD: TextIndexParams(
+        type=TextIndexType.TEXT, tokenizer=TokenizerType.WORD, min_token_len=1, lowercase=True
+    ),
+}
 
 
 class QdrantVectorStore:
-    def __init__(self, url: str, collection: str, dim: int, api_key: str | None = None) -> None:
-        self.client = QdrantClient(url=url, api_key=api_key, timeout=30)
+    def __init__(self, *, url: str, collection: str, dim: int, api_key: str | None) -> None:
         self.collection = collection
         try:
-            if not self.client.collection_exists(self.collection):
-                self.client.create_collection(
-                    collection_name=self.collection,
-                    vectors_config=VectorParams(size=dim, distance=Distance.COSINE),
+            self.client = QdrantClient(location=url, api_key=api_key, timeout=30)
+            self._ensure_collection(dim)
+            for field_name, schema in PAYLOAD_INDEXES.items():
+                self.client.create_payload_index(
+                    collection_name=collection,
+                    field_name=field_name,
+                    field_schema=schema,
                 )
-            self.ensure_indices()
-        except Exception as e:
-            raise VectorStoreError(f"Failed to init Qdrant: {e}") from e
+        except Exception as error:
+            raise VectorStoreError("The vector store is unavailable.") from error
 
-    def ensure_indices(self) -> None:
+    def _ensure_collection(self, dim: int) -> None:
+        if self.client.collection_exists(self.collection):
+            return
         try:
-            self.client.create_payload_index(
+            self.client.create_collection(
                 collection_name=self.collection,
-                field_name="doc_id",
-                field_schema="keyword",
+                vectors_config=VectorParams(size=dim, distance=Distance.COSINE),
             )
-            self.client.create_payload_index(
-                collection_name=self.collection,
-                field_name="sha256",
-                field_schema="keyword",
-            )
-        except Exception:
-            pass
+        except UnexpectedResponse as error:
+            if error.status_code != HTTPStatus.CONFLICT:
+                raise
 
-    def upsert(self, ids: list[str], vectors: list[list[float]], payloads: list[dict]) -> None:
+    def upsert(self, points: list[PointStruct]) -> None:
         try:
-            points = [PointStruct(id=ids[i], vector=vectors[i], payload=payloads[i]) for i in range(len(ids))]
             self.client.upsert(self.collection, points=points)
-        except Exception as e:
-            raise VectorStoreError(f"Qdrant upsert failed: {e}") from e
+        except Exception as error:
+            raise VectorStoreError("Failed to index document content.") from error
 
-    def delete_by_doc_id(self, doc_id: str) -> None:
+    def delete_by_sha256(self, sha256: str) -> None:
         try:
             self.client.delete(
                 collection_name=self.collection,
                 points_selector=Filter(
-                    must=[FieldCondition(key="doc_id", match=MatchValue(value=doc_id))]
+                    must=[FieldCondition(key="sha256", match=MatchValue(value=sha256))]
                 ),
             )
-        except Exception as e:
-            raise VectorStoreError(f"Qdrant delete failed: {e}") from e
+        except Exception as error:
+            raise VectorStoreError("Failed to remove document content.") from error
 
-    def search(self, query_vector: list[float], top_k: int, doc_ids: list[str] | None = None, sha256s: list[str] | None = None) -> list[RetrievedChunk]:
-        try:
-            must_filters = []
-            if doc_ids:
-                if len(doc_ids) == 1:
-                     must_filters.append(FieldCondition(key="doc_id", match=MatchValue(value=doc_ids[0])))
-                else:
-                     must_filters.append(FieldCondition(key="doc_id", match=MatchAny(any=doc_ids)))
-            
-            if sha256s:
-                if len(sha256s) == 1:
-                     must_filters.append(FieldCondition(key="sha256", match=MatchValue(value=sha256s[0])))
-                else:
-                     must_filters.append(FieldCondition(key="sha256", match=MatchAny(any=sha256s)))
-
-            qfilter = Filter(must=must_filters) if must_filters else None
-
-            results = self.client.query_points(
+    def search(self, vector: list[float], limit: int, sha256s: list[str]) -> list[Passage]:
+        with self._reading():
+            points = self.client.query_points(
                 collection_name=self.collection,
-                query=query_vector,
+                query=vector,
+                query_filter=self._filter(sha256s),
                 with_payload=True,
-                limit=top_k,
-                query_filter=qfilter,
+                limit=limit,
             ).points
+        return self._to_passages(points)
 
-            out: list[RetrievedChunk] = []
-            for r in results:
-                payload = getattr(r, "payload", None) or {}
-                text = payload.get("text", "")
-                if not text:
-                    continue
-                out.append(
-                    RetrievedChunk(
-                        chunk_id=str(getattr(r, "id", "")),
-                        source=payload.get("source", ""),
-                        text=text,
-                        doc_id=payload.get("doc_id"),
-                        chunk_index=payload.get("chunk_index"),
-                        page_number=payload.get("page_number"),
-                    )
-                )
-            return out
-        except Exception as e:
-            raise VectorStoreError(f"Qdrant search failed: {e}") from e
-
-    def search_grouped(self, query_vector: list[float], top_k_groups: int, group_size: int, doc_ids: list[str] | None = None, sha256s: list[str] | None = None) -> list[RetrievedChunk]:
-        try:
-            must_filters = []
-            if doc_ids:
-                if len(doc_ids) == 1:
-                     must_filters.append(FieldCondition(key="doc_id", match=MatchValue(value=doc_ids[0])))
-                else:
-                     must_filters.append(FieldCondition(key="doc_id", match=MatchAny(any=doc_ids)))
-
-            if sha256s:
-                if len(sha256s) == 1:
-                     must_filters.append(FieldCondition(key="sha256", match=MatchValue(value=sha256s[0])))
-                else:
-                     must_filters.append(FieldCondition(key="sha256", match=MatchAny(any=sha256s)))
-
-            qfilter = Filter(must=must_filters) if must_filters else None
-
-            groups = self.client.query_points_groups(
+    def search_terms(
+        self,
+        vector: list[float],
+        terms: list[str],
+        limit_per_term: int,
+        sha256s: list[str],
+    ) -> list[Passage]:
+        if not terms:
+            return []
+        with self._reading():
+            responses = self.client.query_batch_points(
                 collection_name=self.collection,
-                query=query_vector,
-                group_by="sha256", # Group by content hash since multiple docs might share it
-                limit=top_k_groups,
-                group_size=group_size,
-                query_filter=qfilter,
-                with_payload=True,
-            ).groups
-
-            out: list[RetrievedChunk] = []
-            for g in groups:
-                for r in g.hits:
-                    payload = getattr(r, "payload", None) or {}
-                    text = payload.get("text", "")
-                    if not text:
-                        continue
-                    out.append(
-                        RetrievedChunk(
-                            chunk_id=str(getattr(r, "id", "")),
-                            source=payload.get("source", ""),
-                            text=text,
-                            doc_id=payload.get("doc_id"),
-                            chunk_index=payload.get("chunk_index"),
-                            page_number=payload.get("page_number"),
-                        )
+                requests=[
+                    QueryRequest(
+                        query=vector,
+                        filter=self._filter(sha256s, term),
+                        with_payload=True,
+                        limit=limit_per_term,
                     )
-            return out
-        except Exception as e:
-            raise VectorStoreError(f"Qdrant search groups failed: {e}") from e
+                    for term in terms
+                ],
+            )
+        return self._to_passages([point for response in responses for point in response.points])
+
+    def read_all(self, sha256s: list[str]) -> list[Passage]:
+        records: list[Record] = []
+        offset = None
+        with self._reading():
+            while True:
+                page, offset = self.client.scroll(
+                    collection_name=self.collection,
+                    scroll_filter=self._filter(sha256s),
+                    limit=READ_PAGE_SIZE,
+                    offset=offset,
+                    with_payload=True,
+                )
+                records.extend(page)
+                if offset is None:
+                    break
+        passages = self._to_passages(records)
+        return sorted(
+            passages, key=lambda item: (item["source"], item["doc_id"], item["chunk_index"])
+        )
+
+    @contextmanager
+    def _reading(self) -> Iterator[None]:
+        try:
+            yield
+        except Exception as error:
+            raise VectorStoreError("Document search failed.") from error
+
+    @staticmethod
+    def _filter(sha256s: list[str], term: str | None = None) -> Filter:
+        conditions: list[Condition] = [FieldCondition(key="sha256", match=MatchAny(any=sha256s))]
+        if term:
+            conditions.append(FieldCondition(key=TEXT_FIELD, match=MatchText(text=term)))
+        return Filter(must=conditions)
+
+    @staticmethod
+    def _to_passages(points: Sequence[ScoredPoint | Record]) -> list[Passage]:
+        return [
+            Passage(
+                chunk_id=str(point.id),
+                doc_id=payload.get("doc_id") or "",
+                source=payload.get("source") or "",
+                text=payload[TEXT_FIELD],
+                page_number=payload.get("page_number"),
+                chunk_index=payload.get("chunk_index") or 0,
+                score=point.score if isinstance(point, ScoredPoint) else 0.0,
+            )
+            for point in points
+            if (payload := point.payload or {}).get(TEXT_FIELD)
+        ]
